@@ -1,0 +1,122 @@
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+from transformers import AutoTokenizer, logging
+import gradio as gr
+
+# 1. Hardcoded GSM8K Top 10 Data
+TRAIN_TEXT = """
+Q: Natalia sold clips to 48 of her friends in April, and then she sold half as many clips in May. How many clips did Natalia sell altogether in April and May? A: Natalia sold 48/2 = 24 clips in May. Natalia sold 48+24 = 72 clips altogether in April and May. #### 72 <|endoftext|>
+Q: Weng earns $12 an hour for tutoring. If he tutors for 35 hours a month and helps out with chores for $5 a week, how much does he earn a month? A: He earns 12 * 35 = $420 from tutoring. There are 4 weeks in a month, so he earns 5 * 4 = $20 from chores. He earns 420 + 20 = $440 a month. #### 440 <|endoftext|>
+Q: Julie is reading a 120-page book. She has already read 12 pages and wants to finish the book in 9 days. How many pages should she read a day? A: Julie has 120 - 12 = 108 pages left to read. To finish in 9 days, she needs to read 108 / 9 = 12 pages a day. #### 12 <|endoftext|>
+Q: James writes a 308-page manuscript in two weeks. He writes the same number of pages each day. How many pages does he write a day? A: There are 2 * 7 = 14 days in two weeks. James writes 308 / 14 = 22 pages a day. #### 22 <|endoftext|>
+Q: Mark has a garden with flowers. He has 10 rows of flowers with 5 flowers in each row. He wants to add 2 more rows of flowers. How many flowers will he have? A: Mark currently has 10 * 5 = 50 flowers. After adding 2 rows, he will have 12 rows. So, 12 * 5 = 60 flowers. #### 60 <|endoftext|>
+Q: Albert is wondering how much pizza he can eat in one day. He buys 2 large pizzas and 2 small pizzas. A large pizza has 16 slices and a small pizza has 8 slices. How many slices does he have? A: Total slices = (2 * 16) + (2 * 8) = 32 + 16 = 48 slices. #### 48 <|endoftext|>
+Q: Ken created a care package for his brother. He put 4 boxes of crackers, 3 packs of beef jerky, and 2 bottles of water. If each box of crackers costs $2, beef jerky costs $3, and water costs $1, what is the total cost? A: (4 * 2) + (3 * 3) + (2 * 1) = 8 + 9 + 2 = $19. #### 19 <|endoftext|>
+Q: Alexis is 10 years older than her brother. If her brother is 5 years old, how old will Alexis be in 5 years? A: Alexis is currently 5 + 10 = 15 years old. In 5 years, she will be 15 + 5 = 20 years old. #### 20 <|endoftext|>
+Q: A Maritimer is painting her house. She uses 3 gallons of paint for the first room and 2 gallons for the second. If paint costs $20 a gallon, how much did she spend? A: Total paint = 3 + 2 = 5 gallons. Total cost = 5 * 20 = $100. #### 100 <|endoftext|>
+Q: If a train travels at 60 mph, how far will it travel in 3 hours? A: Distance = Speed * Time. Distance = 60 * 3 = 180 miles. #### 180 <|endoftext|>
+"""
+
+# 2. Configuration
+config = {
+    "batch_size": 16,
+    "block_size": 128,
+    "max_iters": 400,
+    "lr": 1e-3,
+    "n_embd": 256,
+    "n_head": 4,
+    "n_layer": 4,
+    "device": 'cuda' if torch.cuda.is_available() else 'cpu'
+}
+
+logging.set_verbosity_error()
+tokenizer = AutoTokenizer.from_pretrained("gpt2")
+train_data = torch.tensor(tokenizer.encode(TRAIN_TEXT), dtype=torch.long, device=config['device'])
+
+def get_batch():
+    ix = torch.randint(len(train_data) - config['block_size'], (config['batch_size'],))
+    x = torch.stack([train_data[i:i+config['block_size']] for i in ix])
+    y = torch.stack([train_data[i+1:i+config['block_size']+1] for i in ix])
+    return x, y
+
+# 3. Model Architecture
+class Block(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(config['n_embd'])
+        self.attn = nn.MultiheadAttention(config['n_embd'], config['n_head'], batch_first=True)
+        self.ln2 = nn.LayerNorm(config['n_embd'])
+        self.ff = nn.Sequential(
+            nn.Linear(config['n_embd'], 4 * config['n_embd']), 
+            nn.GELU(), 
+            nn.Linear(4 * config['n_embd'], config['n_embd'])
+        )
+
+    def forward(self, x):
+        t = x.size(1)
+        mask = torch.triu(torch.ones(t, t, device=x.device), 1).bool()
+        a_in = self.ln1(x)
+        attn_out, _ = self.attn(a_in, a_in, a_in, attn_mask=mask, need_weights=False)
+        x = x + attn_out
+        return x + self.ff(self.ln2(x))
+
+class TinyMathGPT(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.tok_emb = nn.Embedding(tokenizer.vocab_size, config['n_embd'])
+        self.pos_emb = nn.Parameter(torch.zeros(1, config['block_size'], config['n_embd']))
+        self.blocks = nn.Sequential(*[Block() for _ in range(config['n_layer'])])
+        self.ln_f = nn.LayerNorm(config['n_embd'])
+        self.head = nn.Linear(config['n_embd'], tokenizer.vocab_size)
+
+    def forward(self, idx, targets=None):
+        x = self.tok_emb(idx) + self.pos_emb[:, :idx.size(1), :]
+        x = self.blocks(x)
+        logits = self.head(self.ln_f(x))
+        loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1)) if targets is not None else None
+        return logits, loss
+
+# 4. Training
+model = TinyMathGPT().to(config['device'])
+if config['device'] == 'cuda':
+    # Optimization: Use torch.compile only if CUDA is available
+    model = torch.compile(model)
+
+optimizer = torch.optim.AdamW(model.parameters(), lr=config['lr'])
+scaler = torch.amp.GradScaler('cuda', enabled=(config['device'] == 'cuda'))
+
+print(f"🚀 Device: {config['device']}")
+print("🚀 Training starting...")
+model.train()
+for i in range(config['max_iters']):
+    xb, yb = get_batch()
+    with torch.amp.autocast('cuda', enabled=(config['device'] == 'cuda')):
+        _, loss = model(xb, yb)
+    optimizer.zero_grad(set_to_none=True)
+    scaler.scale(loss).backward()
+    scaler.step(optimizer)
+    scaler.update()
+    if i % 100 == 0: print(f"Iter {i} | Loss: {loss.item():.4f}")
+
+# 5. Interface
+def solve(question):
+    model.eval()
+    ids = tokenizer.encode(f"Q:{question} A:", return_tensors="pt").to(config['device'])
+    for _ in range(128):
+        logits, _ = model(ids[:, -config['block_size']:])
+        next_id = torch.argmax(logits[:, -1, :], dim=-1, keepdim=True)
+        ids = torch.cat((ids, next_id), dim=1)
+        if next_id.item() == tokenizer.eos_token_id: break
+    
+    response = tokenizer.decode(ids[0], skip_special_tokens=True)
+    return response.split("A:")[-1].strip()
+
+demo = gr.Interface(
+    fn=solve, 
+    inputs="text", 
+    outputs="text", 
+    title="GSM8K Instant Solver",
+    description="Ask a math question based on the Top 10 GSM8K problems."
+)
+demo.launch(share=True)
